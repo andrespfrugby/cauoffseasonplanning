@@ -2184,8 +2184,13 @@ body.light-mode .ag-day.con{background:rgba(0,0,0,.03)}
 .prog-dias{display:block;font-size:10px;color:var(--muted);margin-top:3px;opacity:.75;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prog-asig{font-size:10px;padding:4px 9px;border-radius:20px;flex-shrink:0;
-  background:rgba(0,229,160,.12);color:var(--accent2)}
+  background:rgba(0,229,160,.12);color:var(--accent2);display:inline-flex;align-items:center;gap:0}
 .prog-asig.cero{background:var(--surface2);color:var(--muted)}
+.prog-viejo{display:inline-block;margin-left:7px;padding:2px 8px;border-radius:20px;cursor:pointer;
+  background:rgba(255,160,64,.16);color:#ffa040;border:1px solid rgba(255,160,64,.35);font-weight:600}
+.prog-viejo:hover{background:rgba(255,160,64,.28);color:#ffbe7a}
+.pasig-ya{font-size:9.5px;padding:2px 7px;border-radius:20px;flex-shrink:0;
+  background:rgba(0,229,160,.12);color:var(--accent2)}
 .prog-acts{display:flex;gap:10px;font-size:13px;color:var(--muted);flex-shrink:0}
 .prog-acts span{cursor:pointer}
 .prog-acts span:hover{color:var(--text)}
@@ -3562,6 +3567,7 @@ async function loadRutina() {
   // Cruzar nombres de bloque desde la plantilla publicada (si existe)
   await _aplicarNombresBloque(res.ejercicios, semana, state.dia, squad, res.nombreSemana);
   renderSession(res.ejercicios, res.nombreSemana||'', res.sessionNotes||'', res.dayTitle||'');
+  _recuperarSesion(res.ejercicios);
   // Restore any in-progress weights from localStorage
   if (progressLoad()) {
     // Re-open saved panels for cards that have progress
@@ -3886,7 +3892,7 @@ function renderMainWithBlocks(main){
 // ── SESSION PANEL ─────────────────────────────────────────────
 function renderSessionPanel() {
   if (state.guardado) {
-    return `<div class="session-panel"><div class="saved-msg">✓ Sesión guardada — RPE ${state.rpeSession}${state.tiempoSesion?' · '+state.tiempoSesion+' min':''}</div></div>`;
+    return `<div class="session-panel" id="session-panel"><div class="saved-msg">✓ Sesión guardada — RPE ${state.rpeSession}${state.tiempoSesion?' · '+state.tiempoSesion+' min':''}</div></div>`;
   }
 
   const RPE_H   = [10,14,18,22,26,28,30,34,38,44];
@@ -4819,6 +4825,8 @@ function agRealizarSesion(){
     renderMainWithBlocks(main) +
     renderSessionPanel();
   cont.scrollIntoView({ behavior:'smooth', block:'start' });
+  // Lo que ya registró (y lo que dejó a medias) vuelve a su sitio
+  _recuperarSesion(res.ejercicios);
 }
 function agVolverResumen(){
   const res = _agSesionActual;
@@ -5119,7 +5127,7 @@ async function renderCargaDiaria() {
   const c = document.getElementById('carga-diaria-content');
   if (!c) return;
 
-  const hoyStr = new Date().toISOString().slice(0,10);
+  const hoyStr = _agISO(new Date());
   // Leer la fecha del picker ANTES de destruir el DOM; si no hay, usar la guardada o hoy
   const picker = document.getElementById('cd-date');
   if (picker && picker.value) _cdFecha = picker.value;
@@ -5417,7 +5425,7 @@ async function renderControlCargas() {
 
   const [yy, mm] = _ccMes.split('-').map(Number);
   const mesNombre = _MESES[mm-1] + ' ' + yy;
-  const hoyStr = new Date().toISOString().slice(0,10);
+  const hoyStr = _agISO(new Date());
 
   // ── Construir la cuadrícula del mes (semanas L-D) ──
   const primero = new Date(yy, mm-1, 1);
@@ -5761,6 +5769,44 @@ function repSwitchMode(mode) {
   repLoadData();
 }
 
+// Días REALMENTE programados por squad y semana. Se piden una vez por
+// informe y se cachean: el denominador de "3/4" sale de la hoja, no de la
+// intención que haya escrita en la ficha del jugador.
+var _repProgCache = {};
+async function _repDiasProgramados(squads, semanas){
+  const falta = [];
+  squads.forEach(sq => semanas.forEach(n => {
+    if (_repProgCache[sq+'|'+n] === undefined) falta.push([sq,n]);
+  }));
+  if (falta.length){
+    const sqs = [...new Set(falta.map(x=>x[0]))];
+    const sem = [...new Set(falta.map(x=>x[1]))];
+    try{
+      const r = await api({ action:'getDiasProgramados', squads:sqs, semanas:sem });
+      if (r && r.ok && r.porSquad){
+        sqs.forEach(sq => sem.forEach(n => {
+          const v = (r.porSquad[sq]||{})[String(n)];
+          _repProgCache[sq+'|'+n] = (typeof v === 'number') ? v : null;
+        }));
+      }
+    }catch(e){}
+    // lo que no haya contestado queda a null y se usará la ficha
+    falta.forEach(([sq,n]) => { if (_repProgCache[sq+'|'+n]===undefined) _repProgCache[sq+'|'+n]=null; });
+  }
+  return (sq, n) => _repProgCache[sq+'|'+n];
+}
+// Programados de un jugador en un periodo: lo real si se sabe; si no, su ficha.
+function _progDe(lector, j, semanas, sqFiltro){
+  const sq = j.squad || sqFiltro || '';
+  let total = 0, real = false;
+  semanas.forEach(n => {
+    const v = lector(sq, n);
+    if (typeof v === 'number' && v > 0){ total += v; real = true; }
+    else total += (j.diasProgramados || 5);
+  });
+  return { prog: total, real: real };
+}
+
 // Caché de historiales RPE por usuario (evita re-pedir al filtrar mesociclo)
 var _repHistCache = {};
 async function _getHistCached(usuario){
@@ -5866,15 +5912,16 @@ async function repLoadData() {
     const histResults = await Promise.all(
       equipo.map(j => _getHistCached(j.usuario))
     );
+    const lector = await _repDiasProgramados([...new Set(equipo.map(j=>j.squad||sqFilter||''))], [semIdx]);
 
     rows = equipo.map((j, idx) => {
       const res = histResults[idx];
       if (!res.ok || !res.historial) return { nombre:j.nombre, usuario:j.usuario, avgRpe:null, sesCount:0, comp:0, tiempo:null };
       const sesiones = res.historial.filter(h => String(h.semana).trim() === semStr);
       const mt = _repMetricas(sesiones, false);
-      const diasProg = j.diasProgramados || 5;
-      const comp = mt.sesCount > 0 ? Math.min(Math.round((mt.sesCount/diasProg)*100), 100) : 0;
-      return { nombre:j.nombre, usuario:j.usuario, comp, prog:diasProg, ...mt };
+      const pr = _progDe(lector, j, [semIdx], sqFilter);
+      const comp = (mt.sesCount > 0 && pr.prog > 0) ? Math.min(Math.round((mt.sesCount/pr.prog)*100), 100) : 0;
+      return { nombre:j.nombre, usuario:j.usuario, comp, prog:pr.prog, progReal:pr.real, ...mt };
     }).sort((a,b)=>b.comp-a.comp);
 
   } else if (mode === 'meso' || mode === 'u4') {
@@ -5905,16 +5952,18 @@ async function repLoadData() {
     const histResults = await Promise.all(
       equipo.map(j => _getHistCached(j.usuario))
     );
+    const semNums = checks.map(x=>parseInt(x)).filter(x=>!isNaN(x));
+    const lector = await _repDiasProgramados([...new Set(equipo.map(j=>j.squad||sqFilter||''))], semNums);
 
     rows = equipo.map((j, idx) => {
       const res = histResults[idx];
       if (!res.ok || !res.historial) return { nombre:j.nombre, usuario:j.usuario, avgRpe:null, sesCount:0, comp:0, tiempo:null };
       const sesiones = res.historial.filter(h => semSet.has(String(h.semana).trim()));
       const mt = _repMetricas(sesiones, false);
-      // adherencia: sesiones hechas / (días programados × nº semanas)
-      const diasProg = (j.diasProgramados || 5) * nSemanas;
-      const comp = mt.sesCount > 0 ? Math.min(Math.round((mt.sesCount/diasProg)*100), 100) : 0;
-      return { nombre:j.nombre, usuario:j.usuario, comp, prog:diasProg, ...mt };
+      // adherencia: sesiones hechas / sesiones realmente programadas en esas semanas
+      const pr = _progDe(lector, j, semNums, sqFilter);
+      const comp = (mt.sesCount > 0 && pr.prog > 0) ? Math.min(Math.round((mt.sesCount/pr.prog)*100), 100) : 0;
+      return { nombre:j.nombre, usuario:j.usuario, comp, prog:pr.prog, progReal:pr.real, ...mt };
     }).sort((a,b)=>b.comp-a.comp);
 
   } else {
@@ -6299,6 +6348,134 @@ function parseRepsPerSet(repsStr, nSets) {
   return parts;
 }
 
+
+// ── RECUPERAR UNA SESIÓN A MEDIAS ─────────────────────────────
+// El móvil descarta la página en cuanto el jugador se va a otra app.
+// Al volver, la sesión se repintaba en blanco aunque hubiera guardado
+// series, y las metía otra vez. Aquí se le devuelve lo que ya tiene.
+
+// "42''" o "1'30''" → segundos
+function _segDeTexto(t){
+  const s=String(t||'').trim();
+  let m=s.match(/^(\d+)'(\d+)''$/);  if(m) return parseInt(m[1])*60+parseInt(m[2]);
+  m=s.match(/^(\d+)'$/);             if(m) return parseInt(m[1])*60;
+  m=s.match(/^(\d+)''$/);            if(m) return parseInt(m[1]);
+  const n=parseInt(s); return isNaN(n)?0:n;
+}
+
+// "80x5/82x5/85" → { kg:['80','82','85'], reps:['5','5',''] }
+function _parseCargaReal(txt){
+  const kg=[], reps=[], secs=[];
+  String(txt||'').split('/').forEach(tok=>{
+    const t=tok.trim(); if(!t) return;
+    if(/['"]/.test(t)){ secs.push(_segDeTexto(t)); kg.push(''); reps.push(''); return; }
+    const m=t.match(/^([\d.,]+)\s*x\s*(\d+)$/i);
+    if(m){ kg.push(m[1]); reps.push(m[2]); secs.push(0); }
+    else { kg.push(t); reps.push(''); secs.push(0); }
+  });
+  return { kg, reps, secs };
+}
+
+// Pregunta al servidor qué lleva registrado de ESTA sesión y lo pinta
+// como guardado. Si el servidor es antiguo no pasa nada: sigue igual.
+async function _recuperarSesion(ejercicios){
+  if (!state.user || !state.user.usuario) return;
+  let res;
+  try {
+    res = await api({ action:'getRegistrosSesion', usuario:state.user.usuario,
+                      semana:realSemanaIdx(), dia:state.dia });
+  } catch(e){ return; }
+  if (!res || !res.ok) return;
+  const regs = res.registros || {};
+
+  (ejercicios||[]).forEach(e=>{
+    const r = regs[e.ejercicio];
+    if (!r) return;
+    const cardId = (e.bloque+'_'+e.ejercicio).replace(/\W/g,'_');
+    const cs = state.cards[cardId] || (state.cards[cardId]={});
+    cs.ejercicio = e.ejercicio;
+    if (cs.loadObj === undefined) cs.loadObj = e.load_objetivo || '';
+    if (cs.reps    === undefined) cs.reps    = e.reps || '';
+    if (cs.sets    === undefined) cs.sets    = e.sets || '';
+    const p = _parseCargaReal(r.carga_real);
+    cs.targets      = parseLoadTargets(cs.loadObj||'', cs.sets);
+    cs.loadVals     = p.kg.length ? p.kg : [''];
+    cs.loadRepsVals = p.reps;
+    cs.loadTimeSecs = p.secs;
+    cs.loadNota     = r.notas || '';
+    cs.loadSaved    = true;
+    const el = document.getElementById('panel-load-'+cardId);
+    if (el){ el.classList.remove('hidden'); renderLoadPanel(cardId, el); }
+  });
+
+  // El RPE de la sesión
+  if (res.rpe !== null && res.rpe !== undefined && res.rpe !== ''){
+    state.rpeSession   = Number(res.rpe);
+    state.tiempoSesion = res.tiempo || '';
+    state.guardado     = true;
+    const sp = document.getElementById('session-panel');
+    if (sp) sp.outerHTML = renderSessionPanel();
+  }
+
+  // Y encima, lo que estaba a medio escribir y no llegó a guardarse
+  _restaurarBorrador(ejercicios);
+}
+
+// ── BORRADOR LOCAL DE LO NO GUARDADO ──────────────────────────
+function _claveBorrador(){
+  return 'cau_ses_'+((state.user&&state.user.usuario)||'')+'_'+realSemanaIdx()+'_'+state.dia;
+}
+function _guardarBorrador(){
+  if (!state.user) return;
+  try{
+    const data={};
+    Object.entries(state.cards||{}).forEach(([id,cs])=>{
+      if (cs.loadSaved) return;                       // eso ya está en la hoja
+      if (!(cs.loadVals&&cs.loadVals.some(v=>v)) &&
+          !(cs.loadTimeSecs&&cs.loadTimeSecs.some(v=>v>0))) return;
+      data[id]={ loadVals:cs.loadVals, loadRepsVals:cs.loadRepsVals, loadTimeSecs:cs.loadTimeSecs,
+                 activeIdx:cs.activeIdx, loadObj:cs.loadObj, reps:cs.reps, sets:cs.sets,
+                 targets:cs.targets, ejercicio:cs.ejercicio, loadNota:cs.loadNota };
+    });
+    if (!Object.keys(data).length){ localStorage.removeItem(_claveBorrador()); return; }
+    localStorage.setItem(_claveBorrador(), JSON.stringify({ cards:data, ts:Date.now() }));
+  }catch(e){}
+}
+function _restaurarBorrador(ejercicios){
+  try{
+    const raw=localStorage.getItem(_claveBorrador()); if(!raw) return false;
+    const g=JSON.parse(raw);
+    if (Date.now()-(g.ts||0) > 18*3600*1000){ localStorage.removeItem(_claveBorrador()); return false; }
+    let n=0;
+    Object.entries(g.cards||{}).forEach(([id,cs])=>{
+      const act=state.cards[id];
+      if (act && act.loadSaved) return;               // ya guardado: manda la hoja
+      state.cards[id]={ ...(act||{}), ...cs };
+      const el=document.getElementById('panel-load-'+id);
+      if (el){ el.classList.remove('hidden'); renderLoadPanel(id, el); n++; }
+    });
+    if (n){
+      const c=document.getElementById('ag-sesion-cont')||document.getElementById('session-container');
+      if (c && !document.getElementById('aviso-borrador')){
+        const d=document.createElement('div');
+        d.id='aviso-borrador'; d.className='ag-nota';
+        d.style.cssText='margin:0 0 10px;background:rgba(255,160,64,.1);border:1px solid rgba(255,160,64,.3)';
+        d.innerHTML='<span style="font-size:14px">💾</span><span class="ag-nota-txt">'+
+          'Recuperado lo que tenías escrito sin guardar. Dale a <b>Guardar</b> en cada ejercicio.</span>';
+        c.insertBefore(d, c.firstChild);
+      }
+    }
+    return n>0;
+  }catch(e){ return false; }
+}
+function _limpiarBorrador(){ try{ localStorage.removeItem(_claveBorrador()); }catch(e){} }
+
+// Guardar el borrador justo antes de que el móvil congele la página
+document.addEventListener('visibilitychange', function(){
+  if (document.visibilityState==='hidden') _guardarBorrador();
+});
+window.addEventListener('pagehide', function(){ _guardarBorrador(); });
+
 function renderLoadPanel(cardId, el) {
   if (!state.cards[cardId]) state.cards[cardId] = {};
   const cs = state.cards[cardId];
@@ -6469,7 +6646,7 @@ function rcSel(cardId, idx, campo){
   if (!arr[idx] && idx>0 && arr[idx-1]) arr[idx] = arr[idx-1];
   const el = document.getElementById('panel-load-'+cardId);
   if (el) renderLoadPanel(cardId, el);
-  progressSave();
+  progressSave(); _guardarBorrador();
 }
 
 // Teclado de la tabla reps+kg
@@ -6485,7 +6662,7 @@ function rcKey(cardId, key){
   arr[idx] = v;
   const el = document.getElementById('panel-load-'+cardId);
   if (el) renderLoadPanel(cardId, el);
-  progressSave();
+  progressSave(); _guardarBorrador();
 }
 
 function toggleLoadNota(cardId){
@@ -6508,7 +6685,7 @@ function adjReps(cardId, idx, delta) {
   cs.loadRepsVals[idx] = String(next);
   const span = document.getElementById(`reps-val-${cardId}-${idx}`);
   if (span) { span.textContent = next; span.style.color = 'var(--accent2)'; }
-  progressSave();
+  progressSave(); _guardarBorrador();
 }
 
 // Ajustar tiempo con + / − (en pasos de 5 segundos)
@@ -6525,7 +6702,7 @@ function adjTime(cardId, idx, delta) {
   // Mark set box as active/done
   const box = document.querySelector(`#panel-load-${cardId} .load-set-box:nth-child(${idx+1})`);
   if (box) { box.classList.add('done-set'); }
-  progressSave();
+  progressSave(); _guardarBorrador();
 }
 
 // Seleccionar serie activa
@@ -6573,7 +6750,7 @@ function loadNumpad(cardId, key) {
     disp.textContent = cs.loadVals[idx] || '—';
     disp.classList.toggle('has-value', !!cs.loadVals[idx]);
   }
-  progressSave();
+  progressSave(); _guardarBorrador();
 }
 
 // Guardar carga — formato "90x8/92x9" si reps, "42s/45s" si tiempo, "90/92" si normal
@@ -6625,6 +6802,7 @@ async function saveLoad(cardId, ejercicio) {
 
   if (res.ok) {
     cs.loadSaved = true;
+    _guardarBorrador();
     const el = document.getElementById('panel-load-'+cardId);
     if (el) {
       el.innerHTML = `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -7134,6 +7312,9 @@ async function renderAcwr(equipo) {
         const d   = new Date(h.fecha);
         const rpe = parseFloat(h.rpe);
         const min = parseInt(h.tiempo_sesion);
+        // Una fila sin fecha válida tumbaba la gráfica entera al calcular el
+        // ACWR. Se descarta esa fila y el resto se dibuja igual.
+        if (isNaN(d.getTime())) return null;
         if (isNaN(rpe) || isNaN(min) || min <= 0) return null;
         return { d, ua: rpe * min };
       })
@@ -7156,7 +7337,7 @@ async function renderAcwr(equipo) {
     // Map fecha → UA (0 si no entrenó ese día)
     const uaByDate = {};
     sessions.forEach(s => {
-      const key = s.d.toISOString().slice(0,10);
+      const key = _agISO(s.d);
       uaByDate[key] = (uaByDate[key] || 0) + s.ua;
     });
 
@@ -7165,7 +7346,7 @@ async function renderAcwr(equipo) {
     let cursor = new Date(start);
     const series = [];  // ACWR diario para sparkline (últimos 14 puntos con datos)
     while (cursor <= end) {
-      const key = cursor.toISOString().slice(0,10);
+      const key = _agISO(cursor);
       const ua  = uaByDate[key] || 0;
       ewmaA = LAMBDA_A * ua + (1 - LAMBDA_A) * ewmaA;
       ewmaC = LAMBDA_C * ua + (1 - LAMBDA_C) * ewmaC;
@@ -8314,7 +8495,7 @@ async function openPlayerModalWithSemana(usuario, nombre, forceSemana) {
   const dayLabels = ['L','M','X','J','V','S','D'];
   const weekDays = dayLabels.map((lbl,i) => {
     const d = new Date(lun); d.setDate(lun.getDate()+i);
-    const dStr = d.toISOString().slice(0,10);
+    const dStr = _agISO(d);
     const reg = rpeGlobal.find(h => String(h.fecha).slice(0,10) === dStr);
     const isFuture = d > hoy;
     return { lbl, dStr, reg, isFuture };
@@ -8887,6 +9068,39 @@ async function renderPlanner(){
   plannerSub(_plan.sub);
 }
 
+// ── ¿ESTÁ DESPLEGADO EL BACKEND NUEVO? ────────────────────────
+// En Apps Script, pegar el código no basta: hay que desplegar una
+// VERSIÓN NUEVA o se sigue sirviendo el viejo. Eso se notaba solo
+// porque "algo no va", así que ahora se comprueba y se avisa.
+// Solo al staff: al jugador no le sirve de nada.
+var BACKEND_ESPERADO = 20261203;
+var _verBackend = null;
+
+async function _comprobarBackend(){
+  if (_verBackend !== null) return _verBackend;
+  try{
+    const r = await api({ action:'ping' });
+    _verBackend = (r && r.ok && r.ver) ? Number(r.ver) : 0;
+  }catch(e){ _verBackend = 0; }
+  return _verBackend;
+}
+
+async function _avisoBackend(){
+  if (!state.isCoach) return;
+  const v = await _comprobarBackend();
+  if (v >= BACKEND_ESPERADO) return;
+  const pc = document.getElementById('planner-content');
+  if (!pc || document.getElementById('aviso-backend')) return;
+  const d = document.createElement('div');
+  d.id = 'aviso-backend';
+  d.className = 'ind-aviso';
+  d.innerHTML = '<b>El servidor está desactualizado.</b> La web es nueva pero Apps Script '+
+    'sigue sirviendo código viejo, así que los programas y los registros no se comportan como deberían.<br>'+
+    '<span style="opacity:.85">Apps Script → Implementar → Gestionar implementaciones → lápiz → '+
+    '<b>Nueva versión</b> → Implementar.</span>';
+  pc.insertBefore(d, pc.firstChild);
+}
+
 function plannerSub(sub){
   _plan.sub=sub;
   ['cal','gal','prog','indiv','docs'].forEach(s=>{
@@ -8897,6 +9111,7 @@ function plannerSub(sub){
   // parece que el clic no ha hecho nada y se vuelve a pulsar.
   const pc = document.getElementById('planner-content');
   if (pc) pc.innerHTML = '<div class="loader"><div class="spinner"></div></div>';
+  setTimeout(_avisoBackend, 400);
   if(sub==='cal') renderCalendarioCoach();
   else if(sub==='gal') renderGallery();
   else if(sub==='prog') renderProgramas();
@@ -9261,28 +9476,50 @@ function calBloqueCrear(){
 }
 
 // ── Duplicar la semana en otra ──
+var _cdsSq = '';
+function calDupSemanaSq(sq){
+  _cdsSq=sq;
+  // Al cambiar de equipo cambia la fecha que tiene sentido por defecto: al otro
+  // equipo, las mismas fechas; al mismo, la semana siguiente. Se limpia para
+  // que se recalcule en vez de arrastrar la que hubiera.
+  const inp=document.getElementById('cwd-fecha'); if(inp) inp.value='';
+  calDupSemanaPintar();
+}
 function calDupSemanaAbrir(){
   const n=_calCuentaSemana();
   if(!n){ alert('Esta semana no tiene ninguna sesión que duplicar.'); return; }
-  const fechas=_calFechasSemana();
-  const siguiente=_sumarDias(fechas[0],7);
+  _cdsSq=_cal.squad;
   const ov=document.createElement('div');
   ov.className='picker-backdrop'; ov.id='cwd-modal';
-  ov.innerHTML=`
-    <div class="fields-box" onclick="event.stopPropagation()">
-      <div style="font-size:16px;font-weight:700;margin-bottom:2px">Duplicar esta semana</div>
-      <div style="font-size:11px;color:var(--muted);margin-bottom:14px">
-        Se copian las <b style="color:var(--text)">${n}</b> sesion${n===1?'':'es'} del
-        ${_indFechaCorta(fechas[0])} al ${_indFechaCorta(fechas[6])}, cada una en su mismo día de la semana.
-        Las copias nacen ocultas: se publican en Settings cuando estén listas.
-      </div>
-      <label class="indiv-lbl">Lunes de la semana destino</label>
-      <input type="date" id="cwd-fecha" class="pe-addinput" style="margin-bottom:12px" value="${siguiente}">
-      <button class="pe-save" style="margin-top:0" onclick="conBoton(this,'Duplicando…',calDupSemanaGuardar)">Duplicar</button>
-      <button class="doc-cancel-btn" onclick="calDupSemanaCerrar()">Cancelar</button>
-    </div>`;
+  ov.innerHTML='<div class="fields-box" id="cwd-box" onclick="event.stopPropagation()"></div>';
   ov.addEventListener('click', e=>{ if(e.target===ov) calDupSemanaCerrar(); });
   document.body.appendChild(ov);
+  calDupSemanaPintar();
+}
+function calDupSemanaPintar(){
+  const box=document.getElementById('cwd-box');
+  if(!box) return;
+  const n=_calCuentaSemana();
+  const fechas=_calFechasSemana();
+  const otro=!_sqIgual(_cdsSq,_cal.squad);
+  // Al otro equipo, por defecto las mismas fechas. Al mismo, la semana siguiente.
+  const porDefecto = otro ? fechas[0] : _sumarDias(fechas[0],7);
+  const actual = (document.getElementById('cwd-fecha')||{}).value;
+  box.innerHTML=`
+      <div style="font-size:16px;font-weight:700;margin-bottom:2px">Duplicar esta semana</div>
+      <div style="font-size:11px;color:var(--muted);margin-bottom:12px">
+        Se copia${n===1?'':'n'} ${n===1?'la':'las'} <b style="color:var(--text)">${n}</b> sesi${n===1?'ón':'ones'} del
+        ${_indFechaCorta(fechas[0])} al ${_indFechaCorta(fechas[6])}, cada una en su mismo día de la semana.
+        Las copias nacen ocultas.
+      </div>
+      <label class="indiv-lbl">Para qué equipo</label>
+      <div class="csm-sqs">${SQUADS.map(sq=>`<button class="csm-sq${_sqIgual(sq,_cdsSq)?' on':''}"
+          onclick="calDupSemanaSq('${sq.replace(/'/g,"\\'")}')">${sq}</button>`).join('')}</div>
+      ${otro?`<div class="csm-res">Se copia a <b>${_cdsSq}</b> en las mismas fechas. ${_cal.squad} conserva la suya.</div>`:''}
+      <label class="indiv-lbl">Lunes de la semana destino</label>
+      <input type="date" id="cwd-fecha" class="pe-addinput" style="margin-bottom:12px" value="${actual||porDefecto}">
+      <button class="pe-save" style="margin-top:0" onclick="conBoton(this,'Copiando…',calDupSemanaGuardar)">${otro?'Copiar a '+_cdsSq:'Duplicar'}</button>
+      <button class="doc-cancel-btn" onclick="calDupSemanaCerrar()">Cancelar</button>`;
 }
 function calDupSemanaCerrar(){ const m=document.getElementById('cwd-modal'); if(m) m.remove(); }
 async function calDupSemanaGuardar(){
@@ -9291,10 +9528,13 @@ async function calDupSemanaGuardar(){
   if(!destino){ alert('Elige la semana destino'); return; }
   const fechas=_calFechasSemana();
   const res=await api({ action:'duplicarSemanaCal', squad:_cal.squad,
-    desde:fechas[0], hasta:fechas[6], destino:destino });
+    desde:fechas[0], hasta:fechas[6], destino:destino, squadDestino:_cdsSq });
+  const otro=!_sqIgual(_cdsSq,_cal.squad);
   calDupSemanaCerrar();
   if(res&&res.ok){
-    alert('Copiadas '+res.copiados+' sesion'+(res.copiados===1?'':'es')+' ✓\n\nNacen ocultas: actívalas en Settings cuando estén listas.');
+    if(otro){ _cal.squad=_cdsSq; state.coachSquadFilter=_cdsSq; }
+    alert('Copiadas '+res.copiados+' sesion'+(res.copiados===1?'':'es')+(otro?' a '+_cdsSq:'')+
+          ' ✓\n\nNacen ocultas: actívalas en Settings cuando estén listas.');
     renderCalendarioCoach();
   } else {
     alert('No se pudo duplicar: '+((res&&res.error)||''));
@@ -9461,7 +9701,9 @@ async function renderProgramas(){
         <span class="prog-sub">${p.etiqueta?`<span class="prog-tag">${p.etiqueta}</span>`:''}${p.nDias} día${p.nDias!==1?'s':''} · ${p.nEj} ejercicios</span>
         ${dias?`<span class="prog-dias">${dias}</span>`:''}
       </span>
-      <span class="prog-asig${p.asignados?'':' cero'}" title="Jugadores con una sesión con este nombre">${p.asignados?p.asignados+(p.asignados===1?' jugador':' jugadores'):'sin asignar'}</span>
+      <span class="prog-asig${p.asignados?'':' cero'}" title="${p.asignados?'Lo tienen: '+(p.quien||[]).join(', '):'Todavía no lo tiene nadie'}">${p.asignados?p.asignados+(p.asignados===1?' jugador':' jugadores'):'sin asignar'}${
+        p.desactualizados?`<span class="prog-viejo" title="Tienen una versión anterior a la de la biblioteca"
+            onclick="event.stopPropagation();progActualizar('${p.id}')">${p.desactualizados} sin actualizar &#8635;</span>`:''}</span>
       <span class="prog-acts">
         <span title="Asignar a jugadores" onclick="event.stopPropagation();progAsignarAbrir('${p.id}')">&#128101;</span>
         <span title="Duplicar" onclick="event.stopPropagation();progDuplicar('${p.id}')">&#10697;</span>
@@ -9620,6 +9862,22 @@ async function progDuplicar(id){
   else alert('No se pudo duplicar: '+((res&&res.error)||''));
 }
 
+// Empujar la versión de la biblioteca a quien ya tenga el programa.
+// Se conserva lo que cada uno lleve hecho: su copia mantiene su id.
+async function progActualizar(id){
+  const p=(_prog.lista||[]).find(x=>String(x.id)===String(id));
+  const n=p?p.desactualizados:0;
+  if(!confirm('¿Mandarles la versión nueva de «'+((p&&p.nombre)||'este programa')+'»?\n\n'+
+              n+' jugador'+(n!==1?'es':'')+' tiene'+(n!==1?'n':'')+' todavía una versión anterior.\n'+
+              'Lo que ya llevan hecho se conserva.')) return;
+  const res=await api({ action:'actualizarAsignados', idPrograma:id });
+  if(res&&res.ok){
+    alert(res.actualizados? 'Actualizados '+res.actualizados+' jugador'+(res.actualizados!==1?'es':'')+
+          ' ✓\n\n'+(res.jugadores||[]).join(', ') : 'Ya estaban todos al día.');
+    renderProgramas();
+  } else alert('No se pudo actualizar: '+((res&&res.error)||'¿Has desplegado la versión nueva del servidor?'));
+}
+
 async function progBorrar(id, nombre){
   if(!confirm('¿Borrar «'+(nombre||'este programa')+'» de la biblioteca?\n\nLas sesiones ya asignadas a jugadores NO se tocan.')) return;
   const res=await api({ action:'deleteWeek', id:id });
@@ -9635,7 +9893,7 @@ async function progAsignarAbrir(id){
   if(!p){ alert('No se encontró el programa'); return; }
   const squad = p.squad || state.coachSquadFilter || "men's xv";
   _progAsig={ id:id, nombre:p.nombre||'Programa', nDias:p.nDias, dias:p.dias||[],
-              usuarios:[], squad:squad, jugadores:[] };
+              usuarios:[], squad:squad, jugadores:[], quien:(p.quien||[]) };
 
   const ov=document.createElement('div');
   ov.className='picker-backdrop'; ov.id='pasig-modal';
@@ -9668,18 +9926,21 @@ function progAsignarPintar(){
       <span style="font-size:11.5px;color:var(--text2);flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${d.titulo||('Día '+(i+1))}</span>
       <span style="font-size:11px;color:var(--muted)">${d.nEj||0} ej</span>
     </div>`).join('');
+  const tiene=(u)=>(_progAsig.quien||[]).some(x=>String(x).trim()===String(u).trim());
   const jug=_progAsig.jugadores.map(j=>`
     <label style="display:flex;align-items:center;gap:9px;padding:7px 4px;cursor:pointer;font-size:13px;color:var(--text)">
       <input type="checkbox" value="${j.usuario}" onchange="progAsignarJug('${String(j.usuario).replace(/'/g,"\\'")}',this.checked)"
              style="width:16px;height:16px;accent-color:var(--accent2)">
-      ${j.nombre||j.usuario}${j.rugbyposition?` <span style="font-size:10px;color:var(--muted)">${j.rugbyposition}</span>`:''}
+      <span style="flex:1;min-width:0">${j.nombre||j.usuario}${j.rugbyposition?` <span style="font-size:10px;color:var(--muted)">${j.rugbyposition}</span>`:''}</span>
+      ${tiene(j.usuario)?'<span class="pasig-ya">ya lo tiene</span>':''}
     </label>`).join('');
   box.innerHTML=`
     <div style="font-size:16px;font-weight:700;margin-bottom:2px">Asignar programa</div>
     <div style="font-size:11px;color:var(--muted);margin-bottom:14px">
       <b style="color:var(--text)">${String(_progAsig.nombre).replace(/</g,'&lt;')}</b> · ${_progAsig.nDias} día${_progAsig.nDias!==1?'s':''} · ${_progAsig.squad}</div>
     <div class="pasig-nota">Sin fechas: el programa le aparece en su pantalla de inicio,
-      debajo de la sesión del día, y lo va haciendo cuando puede. Tú ves cuántos días lleva.</div>
+      debajo de la sesión del día, y lo va haciendo cuando puede. Tú ves cuántos días lleva.
+      A quien ya lo tenga se le reemplaza su copia, no se le duplica.</div>
     <label class="indiv-lbl">Qué incluye</label>
     <div style="margin-bottom:12px">${fechas||'<div style="font-size:11px;color:var(--muted)">Este programa no tiene días.</div>'}</div>
     <label class="indiv-lbl">Asignar a</label>
@@ -9697,9 +9958,11 @@ async function progAsignarGuardar(){
     creado_por:(state.user&&state.user.usuario)||'' });
   if(res&&res.ok){
     progAsignarCerrar();
-    alert('Asignado a '+res.creados+' jugador'+(res.creados!==1?'es':'')+'.\n\n'+
-          'Les aparece en su pantalla de inicio y lo hacen cuando puedan.\n'+
-          'Cada uno tiene su copia: si le cambias algo a uno, a los demás no les afecta.');
+    const nn=(res.creados||0), na=(res.actualizados||0);
+    alert((nn?'Asignado a '+nn+' jugador'+(nn!==1?'es':'')+'.':'')+
+          (na?(nn?'\n':'')+'Actualizada la copia de '+na+' que ya lo tenía'+(na!==1?'n':'')+'.':'')+
+          '\n\nLes aparece en su pantalla de inicio y lo hacen cuando puedan.\n'+
+          'Si luego editas el programa y le das a Guardar, se les actualiza solo.');
     renderProgramas();
   } else alert('No se pudo asignar: '+((res&&res.error)||''));
 }
@@ -10254,12 +10517,13 @@ async function calMoverGuardar(){
 // Dos caminos en el mismo panel: marcar días sueltos en el calendario,
 // o repetirla cada semana unas cuantas veces. Las copias son
 // independientes y nacen ocultas, como siempre.
-var _csr = { weekId:null, dia:null, titulo:'', origen:'', mes:null, sel:[], ocupados:[], guardando:false };
+var _csr = { weekId:null, dia:null, titulo:'', origen:'', origenSq:'', destSq:'', mes:null, sel:[], ocupados:[], guardando:false };
 
 async function calRepetirSesion(weekId, dia, titulo, fecha){
   if (!weekId){ alert('Esta sesión no se puede repetir desde aquí.'); return; }
   const base = fecha || _cal.fecha || _agISO(new Date());
   _csr = { weekId:weekId, dia:dia, titulo:titulo||'Sesión', origen:base,
+           origenSq:_cal.squad, destSq:_cal.squad,
            mes:base.slice(0,7), sel:[], ocupados:[], guardando:false };
   const ov=document.createElement('div');
   ov.className='picker-backdrop'; ov.id='csr-modal';
@@ -10276,6 +10540,12 @@ function calRepMes(d){
   _csr.mes=n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0');
   calRepPintar(); _csrCargarOcupados();
 }
+function calRepSq(sq){
+  _csr.destSq = sq;
+  // Al cambiar de equipo cambia qué días están ya ocupados
+  _csr.ocupados = [];
+  calRepPintar(); _csrCargarOcupados();
+}
 function calRepToggleDia(f){
   const i=_csr.sel.indexOf(f);
   if(i===-1) _csr.sel.push(f); else _csr.sel.splice(i,1);
@@ -10289,7 +10559,7 @@ async function _csrCargarOcupados(){
   const hasta=`${y}-${String(mm).padStart(2,'0')}-${String(ult).padStart(2,'0')}`;
   try{
     const r=await api({ action:'getAgenda', usuario:(state.user&&state.user.usuario)||'',
-      squad:_cal.squad, desde:desde, hasta:hasta, soloVisibles:false });
+      squad:_csr.destSq||_cal.squad, desde:desde, hasta:hasta, soloVisibles:false });
     if(r&&r.ok){
       _csr.ocupados=Object.keys(r.dias||{}).filter(f=>((r.dias[f].gym||[]).length));
       calRepPintar();
@@ -10305,9 +10575,11 @@ function calRepPintar(){
   const offset=(primero.getDay()+6)%7;
   let celdas='';
   for(let i=0;i<offset;i++) celdas+='<span class="rep-d rep-off"></span>';
+  const otroEq = !_sqIgual(_csr.destSq, _csr.origenSq);
   for(let d=1; d<=ultimo.getDate(); d++){
     const f=`${yy}-${String(mm).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-    const esOrigen=f===_csr.origen;
+    // El día de origen solo se bloquea si la copia va al MISMO equipo
+    const esOrigen=(f===_csr.origen) && !otroEq;
     const sel=_csr.sel.indexOf(f)!==-1;
     const ocup=_csr.ocupados.indexOf(f)!==-1;
     const cls='rep-d'+(esOrigen?' rep-ya':'')+(sel?' rep-sel':'')+((ocup&&!esOrigen&&!sel)?' rep-eq':'');
@@ -10316,9 +10588,13 @@ function calRepPintar(){
   }
   const n=_csr.sel.length;
   box.innerHTML=`
-    <div class="rep-tit">Repetir esta sesión</div>
-    <div class="rep-sub"><b>${String(_csr.titulo).replace(/</g,'&lt;')}</b> &middot; ${_indFechaCorta(_csr.origen)}</div>
-    <div class="rep-preg">Marca los d&iacute;as en los que quieres repetirla.</div>
+    <div class="rep-tit">Repetir o copiar esta sesión</div>
+    <div class="rep-sub"><b>${String(_csr.titulo).replace(/</g,'&lt;')}</b> &middot; ${_indFechaCorta(_csr.origen)} &middot; ${_csr.origenSq}</div>
+    <label class="indiv-lbl" style="margin-top:10px">Para qué equipo</label>
+    <div class="csm-sqs">${SQUADS.map(sq=>`<button class="csm-sq${_sqIgual(sq,_csr.destSq)?' on':''}"
+        onclick="calRepSq('${sq.replace(/'/g,"\\'")}')">${sq}</button>`).join('')}</div>
+    ${otroEq?`<div class="csm-res">Se copia a <b>${_csr.destSq}</b>. ${_csr.origenSq} conserva la suya.</div>`:''}
+    <div class="rep-preg">Marca los d&iacute;as${otroEq?' de '+_csr.destSq:''} en los que quieres ponerla.</div>
     <div class="rep-cal">
       <div class="rep-cal-hd">
         <button class="quad-navbtn" onclick="calRepMes(-1)">&#8249;</button>
@@ -10348,7 +10624,7 @@ async function calRepGuardar(){
   if(_csr.guardando || !_csr.sel.length) return;
   _csr.guardando=true;
   const res = await api({ action:'repetirSesion', weekId:_csr.weekId, dia:_csr.dia,
-    squad:_cal.squad, fechas:_csr.sel });
+    squad:_csr.destSq||_cal.squad, fechas:_csr.sel });
   _csr.guardando=false;
   _csrFin(res);
 }
@@ -10356,14 +10632,17 @@ async function calRepSemanas(n){
   if(_csr.guardando) return;
   _csr.guardando=true;
   const res = await api({ action:'repetirSesion', weekId:_csr.weekId, dia:_csr.dia,
-    squad:_cal.squad, semanas:n });
+    squad:_csr.destSq||_cal.squad, semanas:n });
   _csr.guardando=false;
   _csrFin(res);
 }
 function _csrFin(res){
   if (res && res.ok){
+    const sq=_csr.destSq, otro=!_sqIgual(sq,_csr.origenSq);
     calRepCerrar(); calCerrar();
-    alert('Sesión repetida en '+res.creadas+' día'+(res.creadas!==1?'s':'')+'.\n\nQuedan OCULTAS para los jugadores hasta que las actives.');
+    if (otro){ _cal.squad=sq; state.coachSquadFilter=sq; }
+    alert('Copiada en '+res.creadas+' día'+(res.creadas!==1?'s':'')+(otro?' de '+sq:'')+
+          '.\n\nQuedan OCULTAS para los jugadores hasta que las actives.');
     renderCalendarioCoach();
   } else alert('No se pudo repetir: '+((res&&res.error)||''));
 }
@@ -11310,7 +11589,7 @@ function fmtDateShort(d){
 // Duplica una semana: copia toda la estructura con nombre nuevo y la abre para editar
 function _sumarDias(fecha,n){
   if(!fecha) return fecha;
-  try{ const d=new Date(fecha+'T00:00'); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); }catch(e){ return fecha; }
+  try{ const d=new Date(fecha+'T00:00'); d.setDate(d.getDate()+n); return _agISO(d); }catch(e){ return fecha; }
 }
 function renderWeekEditor(){
   // Si se está editando un día suelto desde el calendario, se repinta
@@ -12746,11 +13025,19 @@ async function saveWeekNow(){
       btnsP.forEach(b=>{ b.disabled=false; b.textContent='Guardar programa'; });
       _weekGuardando=false; alert('Ponle nombre al programa'); return;
     }
+    // propagar: a quien ya tenga este programa se le deja la versión nueva.
+    // El autoguardado NO propaga, para no mandarle ediciones a medias.
     const resP=await api({ action:'savePrograma', id:w.id||'', nombre:w.nombre,
-      etiqueta:w.etiqueta||'', squad:w.squad||'', dias:limpio.dias,
+      etiqueta:w.etiqueta||'', squad:w.squad||'', dias:limpio.dias, propagar:true,
       creado_por:(state.user&&state.user.usuario)||'' });
     _weekGuardando=false;
     if(resP&&resP.ok){
+      if(resP.actualizados>0){
+        alert('Guardado ✓\n\nSe ha actualizado también a '+resP.actualizados+' jugador'+
+              (resP.actualizados!==1?'es':'')+' que ya lo tenía'+(resP.actualizados!==1?'n':'')+
+              ':\n'+(resP.jugadores||[]).join(', ')+
+              '\n\nLo que ya llevaban hecho se conserva.');
+      }
       limpiarBorrador();
       _plan.week=null;
       plannerSub('prog');
