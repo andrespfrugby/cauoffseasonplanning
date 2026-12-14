@@ -2246,6 +2246,8 @@ body.light-mode .ag-day.con{background:rgba(0,0,0,.03)}
 .rep-tit{font-size:17px;font-weight:700;margin-bottom:3px;color:var(--accent2)}
 .rep-sub{font-size:12.5px;color:var(--text2);margin-bottom:13px}
 .rep-sub b{color:var(--text)}
+.rep-avisa{font-size:11px;line-height:1.5;color:#ffa040;background:rgba(255,160,64,.1);
+  border:1px solid rgba(255,160,64,.28);border-radius:8px;padding:8px 11px;margin:0 0 9px}
 .rep-preg{font-size:13px;margin-bottom:11px;line-height:1.5}
 .rep-cal{background:var(--surface2);border:1px solid var(--border2);border-radius:10px;padding:12px}
 .rep-cal-hd{display:flex;align-items:center;gap:8px;margin-bottom:9px}
@@ -10578,14 +10580,18 @@ function calRepPintar(){
   const otroEq = !_sqIgual(_csr.destSq, _csr.origenSq);
   for(let d=1; d<=ultimo.getDate(); d++){
     const f=`${yy}-${String(mm).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-    // El día de origen solo se bloquea si la copia va al MISMO equipo
+    // El día de origen se marca, pero NO se bloquea: doblar sesión el mismo
+    // día (mañana y tarde) es algo que se hace, y antes no había manera.
     const esOrigen=(f===_csr.origen) && !otroEq;
     const sel=_csr.sel.indexOf(f)!==-1;
     const ocup=_csr.ocupados.indexOf(f)!==-1;
     const cls='rep-d'+(esOrigen?' rep-ya':'')+(sel?' rep-sel':'')+((ocup&&!esOrigen&&!sel)?' rep-eq':'');
-    const tit=esOrigen?'Es el día de esta sesión':(ocup?'Ese día ya tiene sesión':'');
-    celdas+=`<span class="${cls}" title="${tit}" ${esOrigen?'':`onclick="calRepToggleDia('${f}')"`}>${d}</span>`;
+    const tit=esOrigen?'Es el día de esta sesión: se añadirá una segunda'
+                      :(ocup?'Ese día ya tiene sesión':'');
+    celdas+=`<span class="${cls}" title="${tit}" onclick="calRepToggleDia('${f}')">${d}</span>`;
   }
+  // ¿ha marcado días que ya tienen sesión? Conviene decirlo antes de copiar.
+  const yaConSesion=_csr.sel.filter(f=>f===_csr.origen||_csr.ocupados.indexOf(f)!==-1);
   const n=_csr.sel.length;
   box.innerHTML=`
     <div class="rep-tit">Repetir o copiar esta sesión</div>
@@ -10595,6 +10601,8 @@ function calRepPintar(){
         onclick="calRepSq('${sq.replace(/'/g,"\\'")}')">${sq}</button>`).join('')}</div>
     ${otroEq?`<div class="csm-res">Se copia a <b>${_csr.destSq}</b>. ${_csr.origenSq} conserva la suya.</div>`:''}
     <div class="rep-preg">Marca los d&iacute;as${otroEq?' de '+_csr.destSq:''} en los que quieres ponerla.</div>
+    ${yaConSesion.length?`<div class="rep-avisa">Ese d&iacute;a ya tiene sesi&oacute;n: quedar&aacute;n
+      <b>dos</b>, una detr&aacute;s de otra. Para sustituirla, borra la de antes.</div>`:''}
     <div class="rep-cal">
       <div class="rep-cal-hd">
         <button class="quad-navbtn" onclick="calRepMes(-1)">&#8249;</button>
